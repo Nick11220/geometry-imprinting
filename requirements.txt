@@ -4,4 +4,5 @@ numpy
 pillow
 matplotlib
 scipy
-transformers   # optional, only for the CLIP baselines
+scikit-learn
+transformers

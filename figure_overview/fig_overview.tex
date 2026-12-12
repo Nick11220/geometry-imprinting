@@ -1,0 +1,93 @@
+% Overview of the procedure (compiled separately into fig_overview.pdf)
+\documentclass[border=1pt]{standalone}
+\usepackage[T1]{fontenc}
+\usepackage[scaled=0.92]{helvet}
+\renewcommand{\familydefault}{\sfdefault}
+\usepackage{amsmath,amssymb}
+\usepackage{sansmath}
+\sansmath
+\usepackage{graphicx}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,calc,fit,backgrounds}
+\definecolor{geoblue}{HTML}{2A78D6}
+\definecolor{geofill}{HTML}{E3EEFB}
+\definecolor{ink}{HTML}{0B0B0B}
+\definecolor{ink2}{HTML}{52514E}
+\definecolor{rule}{HTML}{C9C8C3}
+\definecolor{soft}{HTML}{F3F2EE}
+\definecolor{known}{HTML}{8A8985}
+\begin{document}
+\begin{tikzpicture}[x=1cm,y=1cm,font=\fontsize{7.5}{9}\selectfont,
+  box/.style={draw=ink2,line width=0.5pt,rounded corners=2pt,fill=white,align=center,inner sep=3pt,minimum height=0.86cm,text=ink},
+  frozen/.style={box,fill=soft},
+  lab/.style={text=ink2,align=left,inner sep=0pt},
+  head/.style={text=ink,align=left,inner sep=0pt,font=\fontsize{8}{9.5}\selectfont},
+  flow/.style={-{Stealth[length=4.5pt,width=3.6pt]},line width=0.6pt,draw=ink2},
+  bflow/.style={-{Stealth[length=4.5pt,width=3.6pt]},line width=0.7pt,draw=geoblue}]
+
+% ------------------------------------------------------------------ panel frames
+\begin{scope}[on background layer]
+  \fill[soft!55,rounded corners=3pt] (0,3.55) rectangle (11.15,6.45);
+  \fill[geofill!55,rounded corners=3pt] (0,0) rectangle (11.15,3.35);
+  \fill[soft!55,rounded corners=3pt] (11.4,0) rectangle (17.4,6.45);
+\end{scope}
+
+% ------------------------------------------------------------------ (a) training
+\node[head,anchor=west] at (0.2,6.16) {(a) Training, performed once on real images of the known classes};
+\node[inner sep=0pt,anchor=west] (kimg) at (0.25,4.95) {\includegraphics[width=3.3cm]{tile_known.png}};
+\node[lab,anchor=north west] at (0.25,4.55) {handwritten samples of $\mathcal{K}$};
+\node[box,anchor=west] (bbA) at (4.35,4.95) {backbone $f_\theta$\\[-1pt]{\fontsize{6.5}{7.5}\selectfont trained}};
+\draw[flow] (kimg.east) -- (bbA.west);
+% classifier rows of known classes
+\foreach \i in {0,...,4}{
+  \fill[known] (7.55,5.42-0.2*\i) rectangle (9.55,5.30-0.2*\i);
+}
+\node[lab,anchor=west] at (9.7,5.07) {rows $w_c$,};
+\node[lab,anchor=west] at (9.7,4.74) {$c\in\mathcal{K}$};
+\draw[flow] (bbA.east) -- (7.45,4.95);
+\node[lab,anchor=north west] at (7.55,4.4) {cosine classifier, scale $s$};
+
+% ------------------------------------------------------------------ (b) addition
+\node[head,anchor=west] at (0.2,3.06) {(b) Addition of the missing classes, without real samples and without training};
+\foreach \n/\x in {A_upper/0.25,A_lower/0.67,D_upper/1.09,D_lower/1.51,J_upper/1.93,J_lower/2.35,M_upper/2.77,M_lower/3.19}{
+  \node[inner sep=0pt,anchor=west,draw=rule,line width=0.3pt] at (\x,1.9) {\includegraphics[width=0.38cm]{tile_geo_\n.png}};
+}
+\node[lab,anchor=north west] at (0.25,1.56) {renderings of $\mathcal{M}$,};
+\node[lab,anchor=north west] at (0.25,1.24) {one set per variant $v$};
+\coordinate (gE) at (3.6,1.9);
+\node[frozen,anchor=west] (bbB) at (4.35,1.9) {backbone $f_\theta$\\[-1pt]{\fontsize{6.5}{7.5}\selectfont frozen}};
+\draw[flow] (gE) -- (bbB.west);
+\node[box,anchor=west,draw=geoblue,text=ink] (mean) at (6.55,1.9) {normalised\\[-1pt]mean};
+\draw[flow] (bbB.east) -- (mean.west);
+% new rows
+\foreach \i in {0,...,3}{
+  \fill[geoblue] (8.75,2.3-0.2*\i) rectangle (10.75,2.18-0.2*\i);
+}
+\draw[bflow] (mean.east) -- (8.65,1.9);
+\node[lab,anchor=north west,text=geoblue!85!black] at (8.75,1.52) {new rows $p_{c,v}$,};
+\node[lab,anchor=north west,text=geoblue!85!black] at (8.75,1.2) {$c\in\mathcal{M}$};
+\node[lab,anchor=north west] at (4.35,1.27) {no parameter};
+\node[lab,anchor=north west] at (4.35,0.95) {is updated};
+
+% ------------------------------------------------------------------ (c) test
+\node[head,anchor=west] at (11.6,6.16) {(c) Test on real images of all classes};
+\node[inner sep=0pt,anchor=west] (timg) at (11.65,5.2) {\includegraphics[width=5.5cm]{tile_test_all.png}};
+\node[lab,anchor=north west] at (11.65,4.86) {handwritten samples of $\mathcal{K}\cup\mathcal{M}$};
+\node[frozen,anchor=north] (bbC) at (12.75,4.25) {backbone $f_\theta$\\[-1pt]{\fontsize{6.5}{7.5}\selectfont frozen}};
+\draw[flow] (12.75,4.52) -- (bbC.north);
+% extended classifier
+\foreach \i in {0,...,4}{
+  \fill[known] (14.25,4.02-0.17*\i) rectangle (16.05,3.92-0.17*\i);
+}
+\foreach \i in {0,...,3}{
+  \fill[geoblue] (14.25,3.17-0.17*\i) rectangle (16.05,3.07-0.17*\i);
+}
+\node[lab,anchor=west] at (16.18,3.63) {$w_c$};
+\node[lab,anchor=west,text=geoblue!85!black] at (16.18,2.86) {$p_{c,v}$};
+\draw[flow] (bbC.east) -- node[above,inner sep=2pt,text=ink2] {$z(x)$} (14.15,3.82);
+\node[box,anchor=north,minimum width=5.3cm] (score) at (14.4,2.2) {$\ell_c(x)=s\,\max_{v}\; z(x)^{\top}p_{c,v}$};
+\draw[flow] (15.15,2.52) -- (15.15,2.2);
+\node[box,anchor=north,minimum width=5.3cm,draw=ink] (pred) at (14.4,1.0) {predicted class $\arg\max_{c\,\in\,\mathcal{K}\cup\mathcal{M}}\ \ell_c(x)$};
+\draw[flow] (score.south) -- (pred.north);
+\end{tikzpicture}
+\end{document}

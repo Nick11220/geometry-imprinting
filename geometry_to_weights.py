@@ -2,7 +2,7 @@
 # Geometry imprinting: training-free addition of unseen classes from rendered geometry
 # Author: Nikzad Motamedi, IMT Nord Europe
 """
-geometry_to_weights.py
+geometry_to_weights.py  (v3)
 
 Question: a model was trained on all classes EXCEPT some (e.g. letters A, J, D, M).
 Can we build the classifier weights of the missing classes WITHOUT any real example of
@@ -29,6 +29,13 @@ References (use real samples of missing classes, NOT zero-shot)
 
 Hyperparameters of geo_* are chosen ONLY on known classes (leave-classes-out CV).
 
+Extended experiments (v3)
+  --dataset emnist_balanced   47 classes (digits, upper case, 11 lower case); class names are case-sensitive
+  --known-subset K            train the backbone on K known classes only (nested random subsets)
+  --font-sweep 1,2,5,10       effect of the number of fonts (random font subsets, one process)
+  --arch resnet18             second backbone
+  --save-embed                store features / prototypes / retrieved samples for the atlas figures
+
 Examples
   python geometry_to_weights.py --dataset emnist --missing A,J,D,M
   python geometry_to_weights.py --dataset mnist  --missing 3,7
@@ -37,8 +44,10 @@ Examples
          --missing cow,dog --templates-dir templates
 """
 import argparse
+import functools
 import glob
 import json
+import math
 import os
 import random
 import time
@@ -52,6 +61,41 @@ import torch.nn.functional as F
 from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 LETTERS = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+DIGITS = "0123456789"
+# EMNIST Balanced: 47 classes. For these 15 letters upper and lower case share one class,
+# the 11 lower-case letters below have their own class.
+MERGED = set("CIJKLMOPSUVWXYZ")
+BALANCED = list(DIGITS) + list(LETTERS) + list("abdefghnqrt")
+FAKE_BALANCED = list("0123") + list("ABCDEJKM") + list("abde")
+FONT_SETS = ("emnist", "mnist", "fake", "emnist_balanced", "fake_balanced")
+CASE_SETS = ("emnist_balanced", "fake_balanced")
+
+
+def glyph_variants(name, dataset):
+    """Geometric variants of one class: dict variant name -> character to render."""
+    if not name.isalpha():
+        return {"glyph": name}
+    if dataset in CASE_SETS:
+        if name.islower():
+            return {"lower": name}
+        return {"upper": name, "lower": name.lower()} if name in MERGED else {"upper": name}
+    return {"upper": name, "lower": name.lower()}
+
+
+def find_class(names, m):
+    """Exact match first (case-sensitive), then a unique case-insensitive match."""
+    m = m.strip()
+    if m in names:
+        return names.index(m)
+    low = [n.lower() for n in names]
+    if low.count(m.lower()) == 1:
+        return low.index(m.lower())
+    raise SystemExit(f"class '{m}' not found (or ambiguous) in {names}")
+
+
+def safe_name(n):
+    """File-system safe class tag (Windows does not distinguish 'a' from 'A')."""
+    return n + "_" if (len(n) == 1 and n.islower()) else n[:3]
 SHAPES = ["circle", "square", "triangle", "hexagon", "octagon", "star", "diamond", "line", "zigzag", "moon"]
 
 
@@ -122,10 +166,17 @@ def find_fonts(user_dir=""):
     return sorted(set(f for f in files if not any(w in os.path.basename(f).lower() for w in BAD_FONT_WORDS)))
 
 
-def render_glyph(ch, font_path, stroke=0, rot=0.0, size=96, style="mnist"):
+@functools.lru_cache(maxsize=4096)
+def _font(font_path, size):
     try:
-        font = ImageFont.truetype(font_path, size)
+        return ImageFont.truetype(font_path, size)
     except Exception:
+        return None
+
+
+def render_glyph(ch, font_path, stroke=0, rot=0.0, size=96, style="mnist"):
+    font = _font(font_path, size)
+    if font is None:
         return None
     img = Image.new("L", (size * 3, size * 3), 0)
     try:
@@ -260,6 +311,63 @@ def _template_images(files, style):
     return out
 
 
+# =========================================================================== hi-res descriptor images (figures only)
+
+
+def to_square(img, size=160, margin=0.12):
+    """PIL 'L' image (white on black) -> size x size float array in [0,1], drawing centred."""
+    bb = img.getbbox()
+    if bb is None:
+        return np.zeros((size, size), np.float32)
+    crop = img.crop(bb)
+    w, h = crop.size
+    s = size * (1 - 2 * margin) / max(w, h)
+    crop = crop.resize((max(1, round(w * s)), max(1, round(h * s))), Image.LANCZOS)
+    out = Image.new("L", (size, size), 0)
+    out.paste(crop, ((size - crop.size[0]) // 2, (size - crop.size[1]) // 2))
+    return np.asarray(out, np.float32) / 255.0
+
+
+def hires_glyph(ch, font_path, size=160):
+    font = _font(font_path, 220)
+    if font is None:
+        return np.zeros((size, size), np.float32)
+    img = Image.new("L", (660, 660), 0)
+    try:
+        ImageDraw.Draw(img).text((220, 110), ch, fill=255, font=font)
+    except Exception:
+        return np.zeros((size, size), np.float32)
+    return to_square(img, size)
+
+
+def hires_shape(name, size=160):
+    img = Image.new("L", (512, 512), 0)
+    d = ImageDraw.Draw(img)
+    for pl in shape_polylines(name):
+        d.line([(256 + 190 * x, 256 - 190 * y) for x, y in pl], fill=255, width=16, joint="curve")
+    return to_square(img, size)
+
+
+def hires_templates(tdir, cls, size=160):
+    """dict variant -> filled silhouette of the first template file of that variant."""
+    files = []
+    for ext in ("png", "jpg", "jpeg", "bmp", "PNG", "JPG", "JPEG"):
+        files += glob.glob(os.path.join(tdir, cls, f"*.{ext}"))
+    out = {}
+    for f in sorted(set(files)):
+        b = os.path.basename(f)
+        var = b.split("_")[0] if "_" in b else "template"
+        if var in out:
+            continue
+        im = Image.open(f).convert("L")
+        im.thumbnail((512, 512))
+        arr = np.asarray(im, np.float32)
+        if np.concatenate([arr[0], arr[-1], arr[:, 0], arr[:, -1]]).mean() > 127:
+            arr = 255 - arr
+        out[var] = to_square(Image.fromarray(((arr > 60) * 255).astype(np.uint8)), size)
+    return out
+
+
 # =========================================================================== data
 
 
@@ -294,15 +402,21 @@ def load_quickdraw(a, names):
 
 def load_data(a, fonts):
     """Returns train_x [N,28,28] in [0,1], train_y, test_x, test_y, class names, image style."""
-    if a.dataset == "fake":  # smoke test: 'handwriting' = other fonts + distortion
-        names = list(LETTERS[: a.fake_classes])
+    if a.dataset in ("fake", "fake_balanced"):  # smoke test: 'handwriting' = other fonts + distortion
+        names = list(LETTERS[: a.fake_classes]) if a.dataset == "fake" else list(FAKE_BALANCED)
         hw_fonts = fonts[len(fonts) // 2:]
         xs, ys = [], []
         rng = np.random.RandomState(0)
         for ci, c in enumerate(names):
+            chars = list(glyph_variants(c, a.dataset).values())
             for _ in range(a.fake_per_class):
                 ch = c if rng.rand() < 0.5 else c.lower()
-                xs.append(render_glyph(ch, hw_fonts[rng.randint(len(hw_fonts))], int(rng.randint(2, 9)), float(rng.uniform(-15, 15))))
+                if a.dataset == "fake_balanced":
+                    ch = chars[rng.randint(len(chars))]
+                g = None
+                while g is None:
+                    g = render_glyph(ch, hw_fonts[rng.randint(len(hw_fonts))], int(rng.randint(2, 9)), float(rng.uniform(-15, 15)))
+                xs.append(g)
                 ys.append(ci)
         style = "mnist"
     elif a.dataset == "fake_shapes":  # smoke test: 'hand-drawn' = wobbly shapes
@@ -321,6 +435,11 @@ def load_data(a, fonts):
         return trx, tr_y, tex, te_y, names, "quickdraw"
     else:
         import torchvision
+        if a.dataset == "emnist_balanced":
+            tr = torchvision.datasets.EMNIST(a.data_root, split="balanced", train=True, download=True)
+            te = torchvision.datasets.EMNIST(a.data_root, split="balanced", train=False, download=True)
+            fix = lambda d: d.transpose(1, 2).contiguous().float() / 255.0  # EMNIST is stored transposed
+            return fix(tr.data), tr.targets.clone(), fix(te.data), te.targets.clone(), list(BALANCED), "mnist"
         if a.dataset == "emnist":
             tr = torchvision.datasets.EMNIST(a.data_root, split="letters", train=True, download=True)
             te = torchvision.datasets.EMNIST(a.data_root, split="letters", train=False, download=True)
@@ -341,7 +460,7 @@ def build_descriptors(a, names, fonts, style):
     Variants (e.g. 'upper' / 'lower') become separate prototypes in the *_mp methods."""
     kind = a.descriptor
     if kind == "auto":
-        if a.dataset in ("emnist", "mnist", "fake"):
+        if a.dataset in FONT_SETS:
             kind = "fonts"
         elif all(n in SHAPES for n in names):
             kind = "shapes"
@@ -350,7 +469,7 @@ def build_descriptors(a, names, fonts, style):
     out = {}
     for ci, n in enumerate(names):
         if kind == "fonts":
-            groups = {"upper": n, "lower": n.lower()} if n.isalpha() else {"glyph": n}
+            groups = glyph_variants(n, a.dataset)
             out[ci] = {}
             for gname, ch in groups.items():
                 g = [render_glyph(ch, f, s, 0.0, style=style) for f in fonts for s in (0, 3, 6)]
@@ -407,6 +526,46 @@ class Backbone(nn.Module):
         return self.proj(self.net(x))
 
 
+class BasicBlock(nn.Module):
+    def __init__(self, i, o, stride):
+        super().__init__()
+        self.c1 = nn.Conv2d(i, o, 3, stride, 1, bias=False)
+        self.b1 = nn.BatchNorm2d(o)
+        self.c2 = nn.Conv2d(o, o, 3, 1, 1, bias=False)
+        self.b2 = nn.BatchNorm2d(o)
+        self.sc = None
+        if stride != 1 or i != o:
+            self.sc = nn.Sequential(nn.Conv2d(i, o, 1, stride, bias=False), nn.BatchNorm2d(o))
+
+    def forward(self, x):
+        y = F.relu(self.b1(self.c1(x)), inplace=True)
+        y = self.b2(self.c2(y))
+        return F.relu(y + (x if self.sc is None else self.sc(x)), inplace=True)
+
+
+class ResNet18(nn.Module):
+    """ResNet-18 for 28x28 grey images (3x3 stem, no max-pooling, 4 stages of 2 basic blocks)."""
+
+    def __init__(self, width=64, feat_dim=256):
+        super().__init__()
+        w = width
+        layers = [nn.Conv2d(1, w, 3, 1, 1, bias=False), nn.BatchNorm2d(w), nn.ReLU(inplace=True)]
+        i = w
+        for o, stride in ((w, 1), (2 * w, 2), (4 * w, 2), (8 * w, 2)):
+            layers += [BasicBlock(i, o, stride), BasicBlock(o, o, 1)]
+            i = o
+        layers += [nn.AdaptiveAvgPool2d(1), nn.Flatten()]
+        self.net = nn.Sequential(*layers)
+        self.proj = nn.Linear(8 * w, feat_dim)
+
+    def forward(self, x):
+        return self.proj(self.net(x))
+
+
+def make_backbone(arch, width, feat_dim):
+    return ResNet18(width, feat_dim) if arch == "resnet18" else Backbone(width, feat_dim)
+
+
 def cos_logits(f, W, s):
     return s * F.normalize(f, dim=-1) @ F.normalize(W, dim=-1).T
 
@@ -422,9 +581,9 @@ def class_logits(f, R, owner, n_cls, s, rbias=None):
 
 
 class Net(nn.Module):
-    def __init__(self, n_cls, width, feat_dim):
+    def __init__(self, n_cls, width, feat_dim, arch="cnn"):
         super().__init__()
-        self.backbone = Backbone(width, feat_dim)
+        self.backbone = make_backbone(arch, width, feat_dim)
         self.W = nn.Parameter(torch.randn(n_cls, feat_dim) * 0.01)
         self.log_s = nn.Parameter(torch.tensor(np.log(10.0), dtype=torch.float32))
 
@@ -446,8 +605,15 @@ class Normalizer:
         return (x - self.m) / self.s
 
 
-def train_base(model, x, y, norm, epochs, lr, bs, dev):
+def train_base(model, x, y, norm, epochs, lr, bs, dev, amp=False):
     opt = torch.optim.SGD(model.parameters(), lr=lr, momentum=0.9, weight_decay=5e-4, nesterov=True)
+    amp = bool(amp) and dev.type == "cuda"
+    scaler = None
+    if amp:
+        try:
+            scaler = torch.amp.GradScaler("cuda")
+        except Exception:
+            scaler = torch.cuda.amp.GradScaler()
     steps = epochs * (len(y) // bs)
     sched = torch.optim.lr_scheduler.OneCycleLR(opt, max_lr=lr, total_steps=steps, pct_start=0.15)
     for ep in range(epochs):
@@ -456,16 +622,27 @@ def train_base(model, x, y, norm, epochs, lr, bs, dev):
         tot, cor, ls = 0, 0, 0.0
         for i in range(len(y) // bs):
             idx = perm[i * bs:(i + 1) * bs]
-            out = model(norm(augment(x[idx].unsqueeze(1))))
-            loss = F.cross_entropy(out, y[idx])
-            opt.zero_grad()
-            loss.backward()
-            opt.step()
+            if amp:
+                with torch.autocast("cuda"):
+                    f = model.backbone(norm(augment(x[idx].unsqueeze(1))))
+                out = cos_logits(f.float(), model.W, model.scale)
+                loss = F.cross_entropy(out, y[idx])
+                opt.zero_grad()
+                scaler.scale(loss).backward()
+                scaler.step(opt)
+                scaler.update()
+            else:
+                out = model(norm(augment(x[idx].unsqueeze(1))))
+                loss = F.cross_entropy(out, y[idx])
+                opt.zero_grad()
+                loss.backward()
+                opt.step()
             sched.step()
             ls += loss.item() * len(idx)
             cor += (out.argmax(1) == y[idx]).sum().item()
             tot += len(idx)
-        log(f"  base epoch {ep + 1}/{epochs}  loss {ls / tot:.4f}  train acc {cor / tot:.4f}")
+        if epochs <= 12 or (ep + 1) % max(1, epochs // 8) == 0 or ep + 1 == epochs:
+            log(f"  base epoch {ep + 1}/{epochs}  loss {ls / tot:.4f}  train acc {cor / tot:.4f}")
 
 
 @torch.no_grad()
@@ -663,9 +840,36 @@ def train_linear(x, y, n_cls, norm, steps, dev, l2=1e-3):
     return lin
 
 
+def linear_pixel(a, trx, tr_y, tex, te_y, desc, kmask, remap, known, missing, n_cls, norm, tau, dev):
+    """Linear classifier on raw pixels: the missing rows are predicted from the mean geometry image."""
+    T = lambda cs: torch.tensor(cs, device=dev)
+    lin_k = train_linear(trx[kmask], remap[tr_y[kmask]], len(known), norm, 3000, dev, a.lin_l2)
+    lin_all = train_linear(trx, tr_y, n_cls, norm, 3000, dev, a.lin_l2)
+    with torch.no_grad():
+        Pk = lin_k.weight.detach()
+        gpix = torch.stack([norm(torch.cat(list(desc[c].values())).to(dev)).reshape(-1, 784).mean(0) for c in range(n_cls)])
+        gpix = gpix - gpix.mean(0, keepdim=True)
+        gn = F.normalize(gpix, dim=-1) * Pk.norm(dim=1).mean()
+        a_pix = torch.softmax(tau * F.normalize(gpix[missing], dim=-1) @ F.normalize(gpix[known], dim=-1).T, -1)
+        Pm = gn[missing] + a_pix @ (Pk - gn[known])
+        Wlin = torch.zeros(n_cls, 784, device=dev)
+        blin = torch.zeros(n_cls, device=dev)
+        Wlin[known], blin[known] = Pk, lin_k.bias.detach()
+        Wlin[missing], blin[missing] = Pm, lin_k.bias.detach().mean()
+        pred = (norm(tex).reshape(len(te_y), -1) @ Wlin.T + blin).argmax(1)
+        ism = torch.isin(te_y, T(missing))
+        lin_res = dict(acc_known=(pred[~ism] == te_y[~ism]).float().mean().item(),
+                       acc_missing=(pred[ism] == te_y[ism]).float().mean().item())
+        lin_res["H"] = harmonic(lin_res["acc_known"], lin_res["acc_missing"])
+        true_m = lin_all.weight.detach()[missing]
+        lin_res["cos_pred_vs_true"] = F.cosine_similarity(Pm, true_m, dim=1).mean().item()
+    return lin_res, Pk, Pm, true_m, gpix
+
+
 # =========================================================================== CLIP baselines (foundation model)
 
 PROMPTS = {"emnist": ['a handwritten letter "{}"'], "mnist": ["a handwritten digit {}"],
+           "emnist_balanced": ['a handwritten character "{}"'], "fake_balanced": ['a character "{}"'],
            "quickdraw": ["a hand-drawn sketch of a {}"], "fake": ['a letter "{}"'], "fake_shapes": ["a drawing of a {}"]}
 
 
@@ -745,7 +949,8 @@ def clip_baselines(a, names, desc, trx, tr_y, tex, te_y, known, missing, dev):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("--dataset", default="emnist", choices=["emnist", "mnist", "quickdraw", "fake", "fake_shapes"])
+    p.add_argument("--dataset", default="emnist",
+                   choices=["emnist", "emnist_balanced", "mnist", "quickdraw", "fake", "fake_shapes", "fake_balanced"])
     p.add_argument("--data-root", default="./data")
     p.add_argument("--missing", default="", help="classes never seen in training, e.g. A,J,D,M or triangle,hexagon")
     p.add_argument("--descriptor", default="auto", choices=["auto", "fonts", "shapes", "templates"])
@@ -773,52 +978,93 @@ def main():
     p.add_argument("--clip", action="store_true", help="also run CLIP baselines (needs: pip install transformers)")
     p.add_argument("--clip-model", default="openai/clip-vit-base-patch32")
     p.add_argument("--no-figures", action="store_true")
+    # ---- extended experiments
+    p.add_argument("--arch", default="cnn", choices=["cnn", "resnet18"])
+    p.add_argument("--no-amp", action="store_true", help="resnet18 is trained with mixed precision unless this is given")
+    p.add_argument("--known-subset", type=int, default=0, help="keep only K known classes (0 = all)")
+    p.add_argument("--known-seed", type=int, default=0, help="seed of the nested known-class subsets")
+    p.add_argument("--min-steps", type=int, default=0, help="train the backbone for at least this many steps")
+    p.add_argument("--font-seed", type=int, default=-1, help="seed of the font selection (-1 = --seed)")
+    p.add_argument("--font-sweep", default="", help="e.g. 1,2,5,10,20,40: evaluate random font subsets of these sizes")
+    p.add_argument("--font-reps", type=int, default=10)
+    p.add_argument("--font-pool", type=int, default=80, help="number of usable fonts the subsets are drawn from")
+    p.add_argument("--skip-learned", action="store_true", help="skip geo_mix / geo_ridge / geo_meta / calibration")
+    p.add_argument("--no-linear", action="store_true", help="skip the linear pixel model")
+    p.add_argument("--save-embed", action="store_true", help="save embed.npz for the atlas / gallery figures")
+    p.add_argument("--embed-per-class", type=int, default=400)
+    p.add_argument("--embed-topk", type=int, default=16)
     a = p.parse_args()
     set_seed(a.seed)
     dev = torch.device(a.device)
 
     # ---------------- fonts (only needed for letters / digits)
-    fonts = []
-    if a.dataset in ("emnist", "mnist", "fake") or a.descriptor == "fonts":
-        probe = "0123456789" if a.dataset == "mnist" else LETTERS + LETTERS.lower()
+    fonts, font_pool = [], []
+    fake_fonts = a.dataset in ("fake", "fake_balanced")
+    if a.dataset in FONT_SETS or a.descriptor == "fonts":
+        probe = LETTERS + LETTERS.lower()
+        if a.dataset == "mnist":
+            probe = DIGITS
+        elif a.dataset in CASE_SETS:
+            probe = DIGITS + probe
         all_fonts = find_fonts(a.fonts_dir)
-        fonts = usable_fonts(all_fonts, probe, a.max_fonts * (2 if a.dataset == "fake" else 1), a.seed)
-        if len(fonts) < 2:
+        n_need = a.max_fonts * (2 if fake_fonts else 1)
+        n_pool = max(n_need, a.font_pool) if (a.font_sweep and not fake_fonts) else n_need
+        font_pool = usable_fonts(all_fonts, probe, n_pool, a.seed if a.font_seed < 0 else a.font_seed)
+        fonts = font_pool[:n_need]
+        if len(fonts) < (2 if fake_fonts else 1):
             raise SystemExit(f"only {len(fonts)} usable fonts found; use --fonts-dir")
         log(f"{len(fonts)} usable fonts (of {len(all_fonts)} found)")
+    desc_fonts = fonts[: len(fonts) // 2] if fake_fonts else fonts
 
     # ---------------- data
     trx, tr_y, tex, te_y, names, style = load_data(a, fonts)
     n_cls = len(names)
-    low = [n.lower() for n in names]
     if not a.missing:
-        a.missing = {"emnist": "A,J,D,M", "mnist": "3,7", "fake": "B,E,H"}.get(a.dataset, ",".join(names[2:4]))
-    missing = sorted(low.index(m.strip().lower()) for m in a.missing.split(","))
+        a.missing = {"emnist": "A,J,D,M", "emnist_balanced": "A,J,D,M", "mnist": "3,7", "fake": "B,E,H",
+                     "fake_balanced": "B,J,a"}.get(a.dataset, ",".join(names[2:4]))
+    missing = sorted(find_class(names, m) for m in a.missing.split(","))
     known = [c for c in range(n_cls) if c not in missing]
-    log(f"dataset={a.dataset} classes={n_cls} missing={[names[m] for m in missing]} device={dev}")
+    if 0 < a.known_subset < len(known):  # nested random subsets of the known classes
+        pool_k = known[:]
+        random.Random(a.known_seed).shuffle(pool_k)
+        keep = sorted(pool_k[: a.known_subset] + missing)
+        lut = torch.full((n_cls,), -1, dtype=torch.long)
+        lut[keep] = torch.arange(len(keep))
+        mtr, mte = lut[tr_y] >= 0, lut[te_y] >= 0
+        trx, tr_y, tex, te_y = trx[mtr], lut[tr_y[mtr]], tex[mte], lut[te_y[mte]]
+        miss_names = [names[m] for m in missing]
+        names = [names[c] for c in keep]
+        n_cls = len(names)
+        missing = sorted(names.index(m) for m in miss_names)
+        known = [c for c in range(n_cls) if c not in missing]
+        log(f"known classes restricted to {len(known)}: {' '.join(names[c] for c in known)}")
+    log(f"dataset={a.dataset} classes={n_cls} missing={[names[m] for m in missing]} arch={a.arch} device={dev}")
     if a.base_epochs == 0:
-        a.base_epochs = {"emnist": 8, "mnist": 6, "quickdraw": 10}.get(a.dataset, 15)
-    tag = "".join(names[m][:3] for m in missing)
+        a.base_epochs = {"emnist": 8, "emnist_balanced": 8, "mnist": 6, "quickdraw": 10}.get(a.dataset, 15)
+    tag = "".join(safe_name(names[m]) for m in missing)
     out_dir = os.path.join(a.out, f"{a.dataset}_miss_{tag}_{time.strftime('%Y%m%d_%H%M%S')}")
     os.makedirs(out_dir, exist_ok=True)
 
     trx, tr_y, tex, te_y = trx.to(dev), tr_y.to(dev), tex.to(dev), te_y.to(dev)
     norm = Normalizer(trx.mean().item(), trx.std().item())
 
-    desc, desc_kind = build_descriptors(a, names, fonts if a.dataset != "fake" else fonts[: len(fonts) // 2], style)
+    desc, desc_kind = build_descriptors(a, names, desc_fonts, style)
     log(f"geometry descriptors: {desc_kind}, {sum(len(v) for d in desc.values() for v in d.values())} renderings")
 
     # ---------------- base model on KNOWN classes only
     kmask = torch.isin(tr_y, torch.tensor(known, device=dev))
     remap = torch.full((n_cls,), -1, dtype=torch.long, device=dev)
     remap[known] = torch.arange(len(known), device=dev)
-    model = Net(len(known), a.width, a.feat_dim).to(dev)
+    model = Net(len(known), a.width, a.feat_dim, a.arch).to(dev)
+    if a.min_steps > 0:
+        a.base_epochs = max(a.base_epochs, math.ceil(a.min_steps / max(1, int(kmask.sum()) // a.batch_size)))
     if a.base_cache and os.path.exists(a.base_cache):
         model.load_state_dict(torch.load(a.base_cache, map_location=dev))
         log(f"loaded base model {a.base_cache}")
     else:
         log(f"training base model on {int(kmask.sum())} images of {len(known)} known classes")
-        train_base(model, trx[kmask], remap[tr_y[kmask]], norm, a.base_epochs, a.lr, a.batch_size, dev)
+        train_base(model, trx[kmask], remap[tr_y[kmask]], norm, a.base_epochs, a.lr, a.batch_size, dev,
+                   amp=(a.arch == "resnet18" and not a.no_amp))
         torch.save(model.state_dict(), os.path.join(out_dir, "base_model.pt"))
         if a.base_cache:
             os.makedirs(os.path.dirname(os.path.abspath(a.base_cache)) or ".", exist_ok=True)
@@ -874,13 +1120,17 @@ def main():
     log("leave-classes-out CV on known classes (no missing-class data used)")
     taus = [1, 3, 5, 10, 20, 50]
     cv = {}
-    tau_mix, cv["geo_mix"] = cv_select("geo_mix tau", taus, lambda r, f, t: (geo_mix(Wk_of(r), G[r], G[f], t)[0], T(f)),
-                                       Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
+    learned = not a.skip_learned
+    tau_mix = lam = gam_geo = gam_r5 = None
+    if learned:
+        tau_mix, cv["geo_mix"] = cv_select("geo_mix tau", taus, lambda r, f, t: (geo_mix(Wk_of(r), G[r], G[f], t)[0], T(f)),
+                                           Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
     tau_sh, cv["geo_shift"] = cv_select("geo_shift tau", taus, lambda r, f, t: (geo_shift(Wk_of(r), G[r], G[f], t)[0], T(f)),
                                         Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
-    lam, cv["geo_ridge"] = cv_select("geo_ridge lambda", [0.01, 0.1, 1.0, 10.0, 100.0],
-                                     lambda r, f, l: (geo_ridge([Ginst[c] for c in r], Wk_of(r), G[f], l), T(f)),
-                                     Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
+    if learned:
+        lam, cv["geo_ridge"] = cv_select("geo_ridge lambda", [0.01, 0.1, 1.0, 10.0, 100.0],
+                                         lambda r, f, l: (geo_ridge([Ginst[c] for c in r], Wk_of(r), G[f], l), T(f)),
+                                         Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
     tau_mp, cv["geo_shift_mp"] = cv_select("geo_shift_mp tau", taus, shift_mp, Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
 
     def real_rows(fake, k, gen, mp=False):
@@ -900,13 +1150,15 @@ def main():
                 own.append(c)
         return torch.stack(rows), torch.tensor(own, device=dev)
 
-    gam_geo, cv["geo_shift_mp_cal"] = cv_calibration("calibration geo_shift_mp", lambda r, f, d: shift_mp(r, f, tau_mp),
-                                                     Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
-    gam_r5, cv["real_5shot_cal"] = cv_calibration("calibration real_5shot",
-                                                  lambda r, f, d: real_rows(f, 5, torch.Generator().manual_seed(999 + d)),
-                                                  Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
-    log("meta-training geo_meta on known classes")
-    meta = train_geo_meta(Wk_all, Ginst, tr_f, tr_y, known, nf, scale, a.meta_steps, dev)
+    meta = None
+    if learned:
+        gam_geo, cv["geo_shift_mp_cal"] = cv_calibration("calibration geo_shift_mp", lambda r, f, d: shift_mp(r, f, tau_mp),
+                                                         Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
+        gam_r5, cv["real_5shot_cal"] = cv_calibration("calibration real_5shot",
+                                                      lambda r, f, d: real_rows(f, 5, torch.Generator().manual_seed(999 + d)),
+                                                      Wk_all, known, nf, tr_f, tr_y, scale, a.cv_reps, dev)
+        log("meta-training geo_meta on known classes")
+        meta = train_geo_meta(Wk_all, Ginst, tr_f, tr_y, known, nf, scale, a.meta_steps, dev)
 
     # ---------------- build missing weights: zero real samples of missing classes
     Gk, Gm = G[known], G[missing]
@@ -914,17 +1166,21 @@ def main():
     set_seed(a.seed)
     pred_rows["random"] = (F.normalize(torch.randn(nf, a.feat_dim, device=dev), dim=-1), T(missing))
     pred_rows["glyph_imprint"] = (Gm, T(missing))
-    w, alpha_mix = geo_mix(Wk_all, Gk, Gm, tau_mix)
-    pred_rows["geo_mix"] = (w, T(missing))
+    if learned:
+        w, alpha_mix = geo_mix(Wk_all, Gk, Gm, tau_mix)
+        pred_rows["geo_mix"] = (w, T(missing))
     w, alpha_sh = geo_shift(Wk_all, Gk, Gm, tau_sh)
     pred_rows["geo_shift"] = (w, T(missing))
-    pred_rows["geo_ridge"] = (geo_ridge([Ginst[c] for c in known], Wk_all, Gm, lam), T(missing))
-    with torch.no_grad():
-        pred_rows["geo_meta"] = (meta(Wk_all, Gk, Gm), T(missing))
+    if learned:
+        pred_rows["geo_ridge"] = (geo_ridge([Ginst[c] for c in known], Wk_all, Gm, lam), T(missing))
+        with torch.no_grad():
+            pred_rows["geo_meta"] = (meta(Wk_all, Gk, Gm), T(missing))
     pred_rows["glyph_imprint_mp"] = mp_rows(missing)
     pred_rows["geo_shift_mp"] = shift_mp(known, missing, tau_mp)
-    pred_rows["geo_shift_mp_cal"] = pred_rows["geo_shift_mp"]
-    row_bias = {"geo_shift_mp_cal": gam_geo}
+    row_bias = {}
+    if learned:
+        pred_rows["geo_shift_mp_cal"] = pred_rows["geo_shift_mp"]
+        row_bias["geo_shift_mp_cal"] = gam_geo
 
     R_known, own_known = Wk_all, T(known)
     res = {}
@@ -956,7 +1212,8 @@ def main():
     for k in (1, 5):
         run_ref(f"real_{k}shot", lambda ep: real_rows(missing, k, torch.Generator().manual_seed(100 * k + ep)))
         run_ref(f"real_{k}shot_mp", lambda ep: real_rows(missing, k, torch.Generator().manual_seed(100 * k + ep), mp=True))
-    run_ref("real_5shot_cal", lambda ep: real_rows(missing, 5, torch.Generator().manual_seed(500 + ep)), gam=gam_r5)
+    if learned:
+        run_ref("real_5shot_cal", lambda ep: real_rows(missing, 5, torch.Generator().manual_seed(500 + ep)), gam=gam_r5)
 
     def hybrid(ep):  # geometry rows + one real shot as an extra row
         rr, ro = real_rows(missing, 1, torch.Generator().manual_seed(100 + ep))
@@ -974,31 +1231,107 @@ def main():
         except Exception as e:
             log(f"CLIP baselines skipped ({type(e).__name__}: {e})")
 
-    # ---------------- linear pixel model: weights are literally images
-    log("linear pixel model (weights = images)")
-    lin_k = train_linear(trx[kmask], remap[tr_y[kmask]], len(known), norm, 3000, dev, a.lin_l2)
-    lin_all = train_linear(trx, tr_y, n_cls, norm, 3000, dev, a.lin_l2)
-    with torch.no_grad():
-        Pk = lin_k.weight.detach()
-        gpix = torch.stack([norm(torch.cat(list(desc[c].values())).to(dev)).reshape(-1, 784).mean(0) for c in range(n_cls)])
-        gpix = gpix - gpix.mean(0, keepdim=True)
-        gn = F.normalize(gpix, dim=-1) * Pk.norm(dim=1).mean()
-        a_pix = torch.softmax(tau_sh * F.normalize(gpix[missing], dim=-1) @ F.normalize(gpix[known], dim=-1).T, -1)
-        Pm = gn[missing] + a_pix @ (Pk - gn[known])
-        Wlin = torch.zeros(n_cls, 784, device=dev)
-        blin = torch.zeros(n_cls, device=dev)
-        Wlin[known], blin[known] = Pk, lin_k.bias.detach()
-        Wlin[missing], blin[missing] = Pm, lin_k.bias.detach().mean()
-        pred = (norm(tex).reshape(len(te_y), -1) @ Wlin.T + blin).argmax(1)
-        ism = torch.isin(te_y, T(missing))
-        lin_res = dict(acc_known=(pred[~ism] == te_y[~ism]).float().mean().item(),
-                       acc_missing=(pred[ism] == te_y[ism]).float().mean().item())
-        lin_res["H"] = harmonic(lin_res["acc_known"], lin_res["acc_missing"])
-        true_m = lin_all.weight.detach()[missing]
-        lin_res["cos_pred_vs_true"] = F.cosine_similarity(Pm, true_m, dim=1).mean().item()
-    log(f"  linear pixel model: known {lin_res['acc_known']:.3f} missing {lin_res['acc_missing']:.3f} "
-        f"cos(pred,true) {lin_res['cos_pred_vs_true']:.3f}")
+    # ---------------- effect of the number of fonts (random subsets of a font pool)
+    sweep = []
+    if a.font_sweep and desc_kind == "fonts":
+        pool = desc_fonts if fake_fonts else font_pool
+        counts = sorted({min(int(v), len(pool)) for v in a.font_sweep.split(",") if int(v) > 0})
+        log(f"font sweep: subsets of {counts} fonts drawn from a pool of {len(pool)}")
+        imgs, key = [], []  # one feature bank for every (class, variant, font)
+        for c in range(n_cls):
+            for vi, ch in enumerate(glyph_variants(names[c], a.dataset).values()):
+                for fi, fpath in enumerate(pool):
+                    for st in (0, 3, 6):
+                        g = render_glyph(ch, fpath, st, 0.0, style=style)
+                        if g is not None:
+                            imgs.append(g)
+                            key.append((c, vi, fi))
+        xb = torch.tensor(np.stack(imgs)).to(dev)
+        fb = torch.stack([feats(bb, xb, norm), feats(bb, xb, norm, aug=True)], 1)  # [N,2,D]
+        key = torch.tensor(key, device=dev)
+        nvar = [len(glyph_variants(names[c], a.dataset)) for c in range(n_cls)]
 
+        def sweep_protos(sub):
+            in_sub = torch.isin(key[:, 2], torch.tensor(sub, device=dev))
+            Gv_s, G_s = {}, []
+            for c in range(n_cls):
+                mc = in_sub & (key[:, 0] == c)
+                Gv_s[c] = [proto(fb[mc & (key[:, 1] == v)].reshape(-1, fb.shape[-1])) for v in range(nvar[c])]
+                G_s.append(proto(fb[mc].reshape(-1, fb.shape[-1])))
+            return Gv_s, torch.stack(G_s)
+
+        for n in counts:
+            reps = 1 if n >= len(pool) else a.font_reps
+            for rp in range(reps):
+                sub = sorted(random.Random(7919 * n + rp).sample(range(len(pool)), n))
+                Gv_s, G_s = sweep_protos(sub)
+                Q = torch.stack([g for c in missing for g in Gv_s[c]])
+                Qo = torch.tensor([c for c in missing for _ in Gv_s[c]], device=dev)
+                K = torch.stack([g for c in known for g in Gv_s[c]])
+                V = torch.stack([Wk_all[kpos[c]] for c in known for _ in Gv_s[c]])
+                cand = {"glyph_imprint": (G_s[missing], T(missing)),
+                        "geo_shift": (geo_shift(Wk_all, G_s[known], G_s[missing], tau_sh)[0], T(missing)),
+                        "glyph_imprint_mp": (Q, Qo),
+                        "geo_shift_mp": (F.normalize(Q + torch.softmax(tau_mp * Q @ K.T, -1) @ (V - K), dim=-1), Qo)}
+                for nme, (rows, own) in cand.items():
+                    r = evaluate(torch.cat([R_known, rows]), torch.cat([own_known, own]), te_f, te_y, scale, n_cls, missing)
+                    r["cos_to_oracle"] = float(np.mean([(class_vector(rows, own, c) * oracle[c]).sum().item() for c in missing]))
+                    r.update(n_fonts=n, rep=rp, method=nme)
+                    sweep.append(r)
+            log(f"  {n:3d} fonts: " + "  ".join(
+                f"{m} H {np.mean([r['H'] for r in sweep if r['n_fonts'] == n and r['method'] == m]):.3f}"
+                for m in ("glyph_imprint", "glyph_imprint_mp", "geo_shift_mp")))
+
+    # ---------------- features / prototypes / retrieved samples for the atlas and gallery figures
+    if a.save_embed:
+        gen = torch.Generator().manual_seed(0)
+        sel = []
+        for c in range(n_cls):
+            idx = torch.where(te_y == c)[0].cpu()
+            sel.append(idx[torch.randperm(len(idx), generator=gen)[: a.embed_per_class]])
+        sel = torch.cat(sel).to(dev)
+        rows_g, own_g = pred_rows["glyph_imprint_mp"]
+        rows_s, _ = pred_rows["geo_shift_mp"]
+        Rg, og = torch.cat([R_known, rows_g]), torch.cat([own_known, own_g])
+        pred_g = class_logits(te_f, Rg, og, n_cls, scale).argmax(1)
+        var_names = [gname for c in missing for gname in desc[c]]
+        hires = []
+        tpl = {names[c]: hires_templates(a.templates_dir, names[c]) for c in missing} if desc_kind == "templates" else {}
+        for c in missing:
+            for vi, (gname, ch) in enumerate((glyph_variants(names[c], a.dataset) if desc_kind == "fonts"
+                                              else {g: None for g in desc[c]}).items()):
+                if desc_kind == "fonts":  # the font whose rendering is closest to the prototype
+                    cand = [(fpath, render_glyph(ch, fpath, 0, 0.0, style=style)) for fpath in desc_fonts]
+                    cand = [(fpath, g) for fpath, g in cand if g is not None]
+                    fc = feats(bb, torch.tensor(np.stack([g for _, g in cand])).to(dev), norm)
+                    hires.append(hires_glyph(ch, cand[int((fc @ Gv[c][vi]).argmax())][0]))
+                elif desc_kind == "shapes":
+                    hires.append(hires_shape(names[c]))
+                else:
+                    hires.append(tpl[names[c]].get(gname, np.zeros((160, 160), np.float32)))
+        k_top = min(a.embed_topk, len(te_y))
+        top = torch.topk(te_f @ rows_g.T, k_top, dim=0)  # nearest unseen test samples of every prototype
+        u8 = lambda t: (t.clamp(0, 1) * 255).round().to(torch.uint8).cpu().numpy()
+        np.savez_compressed(
+            os.path.join(out_dir, "embed.npz"),
+            names=np.array(names), missing=np.array(missing), known=np.array(known), descriptor=np.array(desc_kind),
+            dataset=np.array(a.dataset), feat=te_f[sel].cpu().numpy().astype(np.float16), img=u8(tex[sel]),
+            label=te_y[sel].cpu().numpy(), pred=pred_g[sel].cpu().numpy(),
+            w_known=Wk_all.cpu().numpy(), rows_imprint=rows_g.cpu().numpy(), rows_shift=rows_s.cpu().numpy(),
+            row_owner=own_g.cpu().numpy(), row_variant=np.array(var_names), row_hires=np.stack(hires),
+            oracle=oracle.cpu().numpy(), top_img=u8(tex[top.indices.T]), top_label=te_y[top.indices.T].cpu().numpy(),
+            top_sim=top.values.T.cpu().numpy(),
+            acc_missing_class=np.array([(pred_g[te_y == c] == c).float().mean().item() for c in missing]))
+        log("embed.npz saved")
+
+    # ---------------- linear pixel model: weights are literally images
+    lin_res = None
+    if not a.no_linear:
+        log("linear pixel model (weights = images)")
+        lin_res, Pk, Pm, true_m, gpix = linear_pixel(a, trx, tr_y, tex, te_y, desc, kmask, remap, known, missing, n_cls,
+                                                     norm, tau_sh, dev)
+        log(f"  linear pixel model: known {lin_res['acc_known']:.3f} missing {lin_res['acc_missing']:.3f} "
+            f"cos(pred,true) {lin_res['cos_pred_vs_true']:.3f}")
     # ---------------- report
     print("\n" + "=" * 96)
     print(f"{a.dataset}: missing {[names[m] for m in missing]} never seen. descriptor={desc_kind}. base acc on known = {acc0:.3f}")
@@ -1010,9 +1343,14 @@ def main():
     print("=" * 96)
     hp = dict(tau_mix=tau_mix, tau_shift=tau_sh, ridge_lambda=lam, tau_shift_mp=tau_mp, gamma_geo=gam_geo, gamma_real5=gam_r5)
     with open(os.path.join(out_dir, "results.json"), "w") as f:
-        json.dump(dict(args=vars(a), names=names, missing=[names[m] for m in missing], descriptor=desc_kind,
-                       base_acc=acc0, results=res, linear_pixel=lin_res, hyperparams=hp,
-                       cv={k: {str(kk): vv for kk, vv in v.items()} for k, v in cv.items()}), f, indent=2)
+        out = dict(args=vars(a), names=names, missing=[names[m] for m in missing], n_known=len(known),
+                   descriptor=desc_kind, base_acc=acc0, results=res, hyperparams=hp,
+                   cv={k: {str(kk): vv for kk, vv in v.items()} for k, v in cv.items()})
+        if lin_res is not None:
+            out["linear_pixel"] = lin_res
+        if sweep:
+            out["font_sweep"] = sweep
+        json.dump(out, f, indent=2)
     with open(os.path.join(out_dir, "summary.csv"), "w") as f:
         f.write("method,zero_shot,acc_known,acc_missing,H,acc_missing_only,cos_to_oracle\n")
         for nme, r in res.items():
@@ -1084,6 +1422,10 @@ def main():
         plt.close(fig)
 
         # 3) linear pixel model: predicted vs true weight images
+        if lin_res is None:
+            log(f"figures saved (best geometry method: {best}; pixel_weights.png skipped because of --no-linear)")
+            log(f"done. results in {out_dir}")
+            return
         ns = min(8, len(known))
         fig, axs = plt.subplots(nf + 1, max(ns, 4), figsize=(1.6 * max(ns, 4), 1.8 * (nf + 1)))
         v = float(Pk.abs().quantile(0.99))

@@ -1,6 +1,4 @@
 #!/usr/bin/env python
-# Geometry imprinting: training-free addition of unseen classes from rendered geometry
-# Author: Nikzad Motamedi, IMT Nord Europe
 """
 run_paper.py
 
@@ -114,13 +112,12 @@ def run_all(a):
         print(f"\n[{i + 1}/{len(jobs)}] {s} missing={sp} seed={sd}   (elapsed {el:.0f} min)", flush=True)
         log = os.path.join(d, "log.txt")
         os.makedirs(d, exist_ok=True)
-        env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
         with open(log, "w", encoding="utf-8") as f:
-            r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT, env=env)
+            r = subprocess.run(cmd, stdout=f, stderr=subprocess.STDOUT)
         if r.returncode != 0:
             print(f"   FAILED (see {log}); continuing with the next run")
         else:
-            with open(log, encoding="utf-8", errors="replace") as f:
+            with open(log, encoding="utf-8") as f:
                 lines = [l.rstrip() for l in f if l.startswith(("geo_shift_mp ", "real_5shot ", "oracle_mp "))]
             print("   " + "\n   ".join(lines))
 
@@ -269,7 +266,7 @@ def aggregate():
                 if os.path.exists(os.path.join(d, fn)):
                     shutil.copy(os.path.join(d, fn), os.path.join(ROOT, "figures", f"{s}_{fn}"))
 
-    print(open(os.path.join(ROOT, "tables", "runs_info.txt"), encoding="utf-8", errors="replace").read())
+    print(open(os.path.join(ROOT, "tables", "runs_info.txt")).read())
     print("\nH (mean over runs):")
     print(f"{'method':<22}" + "".join(f"{LABEL[s]:>20}" for s in settings))
     for m in MAIN:

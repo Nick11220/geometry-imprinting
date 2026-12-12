@@ -1,6 +1,4 @@
 #!/usr/bin/env python
-# Geometry imprinting: training-free addition of unseen classes from rendered geometry
-# Author: Nikzad Motamedi, IMT Nord Europe
 """
 make_templates.py
 
